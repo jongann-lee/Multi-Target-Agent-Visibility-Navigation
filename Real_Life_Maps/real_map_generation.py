@@ -4,15 +4,18 @@ import math
 from matplotlib.path import Path
 
 class RealTerrainGrid:
-    def __init__(self, elevation_array, k_up=1.0, k_down=2.0):
+    def __init__(self, elevation_array, source, targets, k_up=1.0, k_down=2.0, road_nodes=None, road_edges=None):
         self.m, self.n = elevation_array.shape
-        self.source = (self.m - 1, self.n - 1)
-        self.target = (0, 0)
+        self.source = source
+        self.targets = list(targets)
 
         self.k_up = k_up
         self.k_down = k_down
         self.h_0 = 0.5
-        
+
+        self.road_nodes = road_nodes or set()
+        self.road_edges = road_edges or set()
+
         # 1. Normalize Heights (0.0 to 10.0)
         min_h = np.min(elevation_array)
         max_h = np.max(elevation_array)
@@ -23,17 +26,20 @@ class RealTerrainGrid:
 
         # 2. Create Directed Graph
         self.G = nx.grid_2d_graph(self.m, self.n, create_using=nx.DiGraph)
-        
+
+        targets_set = set(self.targets)
+
         # 3. Store Attributes
         for r in range(self.m):
             for c in range(self.n):
                 node = (r, c)
                 self.G.nodes[node]['height'] = float(self.heights[r, c])
                 self.G.nodes[node]['pos'] = (r, c)
-                
+                self.G.nodes[node]['is_road'] = node in self.road_nodes
+
                 if node == self.source:
                     self.G.nodes[node]['type'] = 'source'
-                elif node == self.target:
+                elif node in targets_set:
                     self.G.nodes[node]['type'] = 'target_unreached'
                 else:
                     self.G.nodes[node]['type'] = 'intermediate'
@@ -83,8 +89,13 @@ class RealTerrainGrid:
             else: # Flat
                 weight = base_dist
                 
+            # Halve cost if both endpoints are road nodes
+            # if self.G.nodes[u]['is_road'] and self.G.nodes[v]['is_road']:
+            #     weight *= 0.5
+
             self.G.edges[u, v]['distance'] = float(weight)
             self.G.edges[u, v]['observed_edge'] = False
+            self.G.edges[u, v]['is_road'] = (u, v) in self.road_edges or (v, u) in self.road_edges
 
 
     def compute_all_visibilities(self, max_radius=30, angular_res=180):
