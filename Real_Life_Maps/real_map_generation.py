@@ -59,7 +59,7 @@ class RealTerrainGrid:
             # Note: r is typically y-axis and c is x-axis in grid indexing
             if ((c - cx)**2 / rx**2) + ((r - cy)**2 / ry**2) <= 1:
                 # Keep source and target safe from being obstacles
-                if node not in [self.source, self.target]:
+                if node not in [self.source, self.targets]:
                     self.G.nodes[node]['type'] = 'obstacle'
         
         # We must recalculate distances to account for the new obstacles
@@ -90,8 +90,8 @@ class RealTerrainGrid:
                 weight = base_dist
                 
             # Halve cost if both endpoints are road nodes
-            # if self.G.nodes[u]['is_road'] and self.G.nodes[v]['is_road']:
-            #     weight *= 0.5
+            if self.G.nodes[u]['is_road'] and self.G.nodes[v]['is_road']:
+                weight *= 0.5
 
             self.G.edges[u, v]['distance'] = float(weight)
             self.G.edges[u, v]['observed_edge'] = False

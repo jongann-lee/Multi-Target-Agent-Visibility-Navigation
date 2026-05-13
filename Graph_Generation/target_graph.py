@@ -494,44 +494,47 @@ def obstacle_sampled_paths(input_graph: nx.Graph, output_graph: nx.Graph, target
 
     return output_graph
 
-def create_fully_connected_target_graph(input_graph: nx.Graph, 
+def create_fully_connected_target_graph(input_graph: nx.Graph, source, targets,
                                         num_neighbors=4, recursions=2, num_obstacles=2, obstacle_hop=2) -> nx.Graph:
     """
-    Takes a graph with target nodes and creates a new, fully connected graph
-    containing only those target nodes. The edge weights in the new graph
-    are the shortest path distances between the nodes in the original graph.
+    Takes a graph and an explicit source + list of targets, and creates a new,
+    fully connected graph containing only those nodes. The edge weights in the
+    new graph are the shortest path distances between the nodes in the original graph.
 
     Args:
-        input_graph (nx.Graph): The graph with nodes marked by a 'type'
-                                attribute (e.g., 'target', 'source'). It
-                                must have a 'distance' attribute on its edges.
+        input_graph (nx.Graph): The environment graph. Must have a 'distance'
+                                attribute on its edges.
+        source: The source node.
+        targets: List of target nodes.
+        num_neighbors: Number of nearest neighbors for path generation.
+        recursions: Recursion depth for obstacle-sampled paths.
+        num_obstacles: Number of obstacles per recursion level.
+        obstacle_hop: Hop radius for obstacle removal.
 
     Returns:
-        nx.Graph: A new, fully connected graph of just the target nodes.
+        nx.Graph: A new, fully connected graph of just the source + target nodes.
     """
     # Initialize a 'num_used' counter on each edge of the input graph
     nx.set_edge_attributes(input_graph, 0, 'num_used')
 
-    # Extract a list of nodes where the 'type' attribute is 'target'
-    target_nodes = [
-        node for node, data in input_graph.nodes(data=True)
-        if data.get("type") == "target_unreached" or data.get("type") == "source"
-    ]
+    target_nodes = [source] + list(targets)
 
     # Create a new, empty graph to store the result
     target_connected_graph = nx.Graph()
-    
-    # Copy nodes with their attributes, mapping 'target_unreached' -> 'target'
+
+    # Copy nodes with their attributes
     for node in target_nodes:
         node_attrs = input_graph.nodes[node].copy()
-        if node_attrs.get('type') == 'target_unreached':
+        if node == source:
+            node_attrs['type'] = 'source'
+        else:
             node_attrs['type'] = 'target'
         target_connected_graph.add_node(node, **node_attrs)
 
     # target_connected_graph = top3_shortest_top4_closest(input_graph, target_connected_graph, target_nodes)
     # target_connected_graph = k_shortest_diverse_paths(input_graph, target_connected_graph, target_nodes)
     target_connected_graph = obstacle_sampled_paths(input_graph, target_connected_graph, target_nodes,
-                                                    num_neighbors=num_neighbors, recursions=recursions, 
+                                                    num_neighbors=num_neighbors, recursions=recursions,
                                                     num_obstacles=num_obstacles, obstacle_hop=obstacle_hop)
 
     return target_connected_graph

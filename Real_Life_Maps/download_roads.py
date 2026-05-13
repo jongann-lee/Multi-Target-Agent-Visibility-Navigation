@@ -118,7 +118,14 @@ def rasterize_roads(edges_gdf, bounds, crs, n_size, wgs84_bounds):
 
 
 def _walk_cells(start, end):
-    """Bresenham line between two grid cells, returning all cells along the path."""
+    """4-connected line between two grid cells.
+
+    Standard Bresenham emits 8-connected lines; when it steps diagonally, the
+    two cells only touch at a corner and there is no edge between them in the
+    4-connected grid graph. We split every diagonal step into two orthogonal
+    steps so consecutive cells in the returned list always differ by exactly
+    one row OR one column.
+    """
     r0, c0 = start
     r1, c1 = end
     cells = []
@@ -135,10 +142,18 @@ def _walk_cells(start, end):
         if r == r1 and c == c1:
             break
         e2 = 2 * err
-        if e2 > -dc:
+        step_r = e2 > -dc
+        step_c = e2 < dr
+        if step_r and step_c:
             err -= dc
             r += sr
-        if e2 < dr:
+            cells.append((r, c))
+            err += dr
+            c += sc
+        elif step_r:
+            err -= dc
+            r += sr
+        else:
             err += dr
             c += sc
 

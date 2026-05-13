@@ -13,7 +13,7 @@ import networkx as nx
 
 from Single_Agent.reward_functions import visibility_reward
 from Single_Agent.lin_kernighan_tsp import solve_tsp_lin_kernighan
-from Graph_Generation.target_graph import stochastic_accumulated_blockage_path
+from Graph_Generation.target_graph import stochastic_accumulated_blockage_path, create_fully_connected_target_graph
 
 def calculate_path_reward(path, env_graph: nx.Graph, reward_ratio: float) -> float:
     """
@@ -70,69 +70,114 @@ def calculate_path_reward(path, env_graph: nx.Graph, reward_ratio: float) -> flo
     
         
 class RepeatedTopK:
-    def __init__(self, reward_ratio: float, env_graph: nx.Graph, target_graph: nx.Graph, 
-                    sample_recursion: int, sample_num_obstacle: int, sample_obstacle_hop: int):
+    def __init__(self, reward_ratio: float, env_graph: nx.Graph,
+                    sample_recursion: int, sample_num_obstacle: int, sample_obstacle_hop: int,
+                    target_graph_num_neighbors: int = 4, target_graph_recursions: int = 2,
+                    target_graph_num_obstacles: int = 2, target_graph_obstacle_hop: int = 2):
             """
             Initializes the RepeatedTopK method with the specified parameters.
 
             Args:
                 reward_ratio (float): A weighting factor to balance visibility reward and distance penalty.
                 env_graph (nx.Graph): The environment graph.
-                target_graph (nx.Graph): The target graph.
+                sample_recursion (int): Recursion depth for stochastic path sampling.
+                sample_num_obstacle (int): Number of obstacles per recursion level for sampling.
+                sample_obstacle_hop (int): Hop radius for obstacle removal during sampling.
+                target_graph_num_neighbors (int): Number of nearest neighbors for target graph construction.
+                target_graph_recursions (int): Recursion depth for target graph diverse paths.
+                target_graph_num_obstacles (int): Number of obstacles for target graph diverse paths.
+                target_graph_obstacle_hop (int): Hop radius for target graph diverse paths.
             """
             self.reward_ratio = reward_ratio
             self.env_graph = env_graph
-            self.target_graph = target_graph
-            
+            self.target_graph = None  # Built dynamically in find_best_path
+
             # sampling parameters
             self.recursion = sample_recursion
             self.num_obstacle = sample_num_obstacle
             self.obstacle_hop = sample_obstacle_hop
 
-    def generate_Hamiltonian_path(self):
+            # target graph generation parameters
+            self.target_graph_num_neighbors = target_graph_num_neighbors
+            self.target_graph_recursions = target_graph_recursions
+            self.target_graph_num_obstacles = target_graph_num_obstacles
+            self.target_graph_obstacle_hop = target_graph_obstacle_hop
+
+    def build_target_graph(self, source):
         """
-        Generates the shortest Hamiltonian path using Lin-Kernighan.
-        (Uses brute force if number of nodes is less than 5)
-        Since TSP returns a cycle, we remove the last node to get a path.
-        
+        Builds the target graph dynamically from the env_graph, then reweights
+        each edge using process_section to account for reward-aware path costs.
+
         Args:
-            num_path: Number of paths (currently only returns 1)
-            target_graph: A fully connected graph with nodes to visit
-            
+            source: The source node.
+
         Returns:
-            the Hamiltonian path
+            The reweighted target graph (also stored as self.target_graph).
         """
-        
-        # Find the source node to use as starting point
-        source_node = None
-        for node in self.target_graph.nodes():
-            if self.target_graph.nodes[node].get('type') == 'source':
-                source_node = node
-                break
-        if source_node is None:
-            raise ValueError("No source node found in the target graph.")
-        
-        # Get TSP cycle 
+        targets = [
+            node for node, data in self.env_graph.nodes(data=True)
+            if data.get('type') == 'target_unreached'
+        ]
+        if not targets:
+            raise ValueError("No target nodes found in env_graph (type='target_unreached')")
+
+        self.target_graph = create_fully_connected_target_graph(
+            self.env_graph,
+            source=source,
+            targets=targets,
+            num_neighbors=self.target_graph_num_neighbors,
+            recursions=self.target_graph_recursions,
+            num_obstacles=self.target_graph_num_obstacles,
+            obstacle_hop=self.target_graph_obstacle_hop,
+        )
+
+        # Reweight each edge: run process_section to find the best path,
+        # then use the negative reward as the initial weight (since TSP minimizes).
+        for u, v in self.target_graph.edges():
+            best_path = self.process_section(u, v)
+            best_reward = calculate_path_reward(best_path, self.env_graph.copy(), self.reward_ratio)
+            self.target_graph.edges[u, v]['distance'] = -best_reward
+            self.target_graph.edges[u, v]['best_path'] = best_path
+
+        # Shift all weights so the minimum becomes 1:
+        # new_weight = (-reward) + max_reward + 1
+        max_reward = max(-self.target_graph.edges[u, v]['distance'] for u, v in self.target_graph.edges())
+        for u, v in self.target_graph.edges():
+            self.target_graph.edges[u, v]['distance'] += max_reward + 1
+
+        return self.target_graph
+
+    def generate_Hamiltonian_path(self, source):
+        """
+        Builds the target graph with reweighted edges, then generates the
+        shortest Hamiltonian path using Lin-Kernighan TSP.
+
+        Args:
+            source: The source node.
+
+        Returns:
+            The Hamiltonian path (ordered list of target nodes starting from source).
+        """
+        self.build_target_graph(source)
+
+        # Get TSP cycle
         node_list = list(self.target_graph.nodes())
         distance_matrix = nx.to_numpy_array(self.target_graph, nodelist=node_list, weight='distance', nonedge=np.inf)
         tsp_cycle, _ = solve_tsp_lin_kernighan(distance_matrix)
         tsp_cycle = [node_list[i] for i in tsp_cycle]
-        # print(f"TSP Cycle: {tsp_cycle}")
-        
-        if len(tsp_cycle) > 1 and tsp_cycle[0] == tsp_cycle [-1]:
-            # If it's a cycle, remove the last node to make it a path
+
+        if len(tsp_cycle) > 1 and tsp_cycle[0] == tsp_cycle[-1]:
             tsp_path_nodes = tsp_cycle[:-1]
         else:
-            # Fallback in case the cycle isn't returned as expected
             tsp_path_nodes = tsp_cycle
 
-        # Rotate the cycle to start from it
+        # Rotate the cycle to start from source
         try:
-            source_idx = tsp_path_nodes.index(source_node)
+            source_idx = tsp_path_nodes.index(source)
         except ValueError:
-            raise ValueError(f"Source node {source_node} not found in TSP path {tsp_path_nodes}")
+            raise ValueError(f"Source node {source} not found in TSP path {tsp_path_nodes}")
         hamiltonian_path = tsp_path_nodes[source_idx:] + tsp_path_nodes[:source_idx]
-                
+
         return hamiltonian_path
     
     def deviate_path_at_node(self, base_path, node_in_path):
@@ -322,45 +367,39 @@ class RepeatedTopK:
 
             return best_path
 
-    def find_best_path(self):
+    def find_best_path(self, source):
         """
-        Finds the nearly best Hamiltonian path using the given method
-        """
+        Finds the best Hamiltonian path by:
+        1. Building the target graph and reweighting edges via process_section
+        2. Solving TSP on the reweighted target graph
+        3. Stitching together the best section paths
 
-        base_Hamiltonian_path = self.generate_Hamiltonian_path()
+        Args:
+            source: The source node.
+
+        Returns:
+            The full path (list of nodes) visiting all targets.
+        """
+        base_Hamiltonian_path = self.generate_Hamiltonian_path(source)
 
         best_path = []
 
-        # Process each section of the Hamiltonian path
+        # Stitch together the best paths for each section
+        # (already computed and stored during build_target_graph)
         for i in range(len(base_Hamiltonian_path) - 1):
             begin_node = base_Hamiltonian_path[i]
             end_node = base_Hamiltonian_path[i + 1]
 
-            # print(f"Processing section from {begin_node} to {end_node}")
+            section_best_path = self.target_graph.edges[begin_node, end_node]['best_path']
 
-            section_best_path = self.process_section(begin_node, end_node)
+            # Ensure correct direction
+            if section_best_path[0] == end_node and section_best_path[-1] == begin_node:
+                section_best_path = section_best_path[::-1]
 
-            # Append the section best path, avoiding duplication of nodes at the end
             if len(best_path) > 0 and best_path[-1] == section_best_path[0]:
                 best_path.extend(section_best_path[1:])
             else:
                 best_path.extend(section_best_path)
-
-        # OPTIONAL: Calculate the total reward of the best path and compare to the original path
-        best_path_reward = calculate_path_reward(best_path, self.env_graph.copy(), self.reward_ratio)
-        
-        original_path = []
-        for i in range(len(base_Hamiltonian_path) - 1):
-            begin_node = base_Hamiltonian_path[i]
-            end_node = base_Hamiltonian_path[i + 1]
-            edge_path = self.target_graph.edges[begin_node, end_node]['diverse_paths'][0]
-            if len(original_path) > 0 and original_path[-1] == edge_path[0]:
-                original_path.extend(edge_path[1:])
-            else:
-                original_path.extend(edge_path)
-        original_path_reward = calculate_path_reward(original_path, self.env_graph.copy(), self.reward_ratio)
-        # print(f"Original Hamiltonian Path Reward: {original_path_reward}")
-        # print(f"Best Path Reward: {best_path_reward}")
 
         return best_path
             
