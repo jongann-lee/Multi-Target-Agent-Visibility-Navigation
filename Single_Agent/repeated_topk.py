@@ -15,7 +15,7 @@ from Single_Agent.reward_functions import visibility_reward
 from Single_Agent.lin_kernighan_tsp import solve_tsp_lin_kernighan
 from Graph_Generation.target_graph import stochastic_accumulated_blockage_path, create_fully_connected_target_graph
 
-def calculate_path_reward(path, env_graph: nx.Graph, reward_ratio: float) -> float:
+def calculate_path_reward(path, env_graph: nx.Graph, reward_ratio: float, discount_factor: float = 1.0) -> float:
     """
     Calculates the total reward for a given path in the enviroment graph.
 
@@ -30,6 +30,7 @@ def calculate_path_reward(path, env_graph: nx.Graph, reward_ratio: float) -> flo
         path (list): A list of nodes representing the path taken by the agent.
         env_graph (nx.Graph): The environment graph containing nodes and edges with attributes.
         reward_ratio (float): A weighting factor to balance visibility reward and distance penalty.
+        discount_factor (float): A factor to discount future observaton rewards.
     Returns: 
         float: The total calculated reward for the given path.
     """
@@ -44,7 +45,7 @@ def calculate_path_reward(path, env_graph: nx.Graph, reward_ratio: float) -> flo
         
         # Calculate visibility reward at the current node
         node_visibility_reward = visibility_reward(env_graph, current_node)
-        total_visibility_reward += node_visibility_reward
+        total_visibility_reward += node_visibility_reward * (discount_factor ** i)
 
         # Calculate the distance to the next node
         edge_distance = env_graph.edges[current_node, next_node]["distance"]
@@ -70,10 +71,10 @@ def calculate_path_reward(path, env_graph: nx.Graph, reward_ratio: float) -> flo
     
         
 class RepeatedTopK:
-    def __init__(self, reward_ratio: float, env_graph: nx.Graph,
+    def __init__(self, reward_ratio: float, env_graph: nx.Graph, 
                     sample_recursion: int, sample_num_obstacle: int, sample_obstacle_hop: int,
                     target_graph_num_neighbors: int = 4, target_graph_recursions: int = 2,
-                    target_graph_num_obstacles: int = 2, target_graph_obstacle_hop: int = 2):
+                    target_graph_num_obstacles: int = 2, target_graph_obstacle_hop: int = 2, obs_discount_factor: float = 1.0):
             """
             Initializes the RepeatedTopK method with the specified parameters.
 
@@ -87,10 +88,12 @@ class RepeatedTopK:
                 target_graph_recursions (int): Recursion depth for target graph diverse paths.
                 target_graph_num_obstacles (int): Number of obstacles for target graph diverse paths.
                 target_graph_obstacle_hop (int): Hop radius for target graph diverse paths.
+                obs_discount_factor (float): Discount factor for visibility reward in path reward calculation.
             """
             self.reward_ratio = reward_ratio
             self.env_graph = env_graph
             self.target_graph = None  # Built dynamically in find_best_path
+            self.obs_discount_factor = obs_discount_factor
 
             # sampling parameters
             self.recursion = sample_recursion
@@ -135,7 +138,7 @@ class RepeatedTopK:
         # then use the negative reward as the initial weight (since TSP minimizes).
         for u, v in self.target_graph.edges():
             best_path = self.process_section(u, v)
-            best_reward = calculate_path_reward(best_path, self.env_graph.copy(), self.reward_ratio)
+            best_reward = calculate_path_reward(best_path, self.env_graph.copy(), self.reward_ratio, self.obs_discount_factor)
             self.target_graph.edges[u, v]['distance'] = -best_reward
             self.target_graph.edges[u, v]['best_path'] = best_path
 
@@ -308,7 +311,7 @@ class RepeatedTopK:
             
             # Calculate the reward for the base path
             # Note: Assuming calculate_path_reward is available in scope or imported
-            reward = calculate_path_reward(shortest_path, self.env_graph.copy(), self.reward_ratio)
+            reward = calculate_path_reward(shortest_path, self.env_graph.copy(), self.reward_ratio, self.obs_discount_factor)
             if reward > best_reward:
                 best_reward = reward
                 best_path = shortest_path
@@ -322,7 +325,7 @@ class RepeatedTopK:
             
             t_reward = time.perf_counter()
             for d_path in deviated_paths:
-                reward = calculate_path_reward(d_path, self.env_graph.copy(), self.reward_ratio)
+                reward = calculate_path_reward(d_path, self.env_graph.copy(), self.reward_ratio, self.obs_discount_factor)
                 if reward > best_reward:
                     best_reward = reward
                     best_path = d_path
@@ -345,7 +348,7 @@ class RepeatedTopK:
             # First calculate the reward of the shortest path
             try:
                 base_path = nx.shortest_path(self.env_graph, begin_node, end_node, "distance")
-                reward = calculate_path_reward(base_path, self.env_graph.copy(), self.reward_ratio)
+                reward = calculate_path_reward(base_path, self.env_graph.copy(), self.reward_ratio, self.obs_discount_factor)
                 if reward > best_reward:
                     best_reward = reward
                     best_path = base_path
@@ -355,7 +358,7 @@ class RepeatedTopK:
                     
 
                 for d_path in deviated_paths:
-                    reward = calculate_path_reward(d_path, self.env_graph.copy(), self.reward_ratio)
+                    reward = calculate_path_reward(d_path, self.env_graph.copy(), self.reward_ratio, self.obs_discount_factor)
                     if reward > best_reward:
                         best_reward = reward
                         best_path = d_path

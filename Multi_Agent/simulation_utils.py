@@ -29,7 +29,7 @@ def _agent_color(idx, agent_colors=None):
 
 
 def render_simulation_frame(env_map, blocked_env_graph, agents, turn_idx, output_path,
-                            agent_colors=None, title=None):
+                            agent_colors=None, title=None, extra_paths=None):
     """Render one frame of the multi-agent simulation to PNG.
 
     Args:
@@ -40,6 +40,9 @@ def render_simulation_frame(env_map, blocked_env_graph, agents, turn_idx, output
         output_path: absolute path to write the PNG.
         agent_colors: optional list of matplotlib colors per agent.
         title: optional title override (default "Turn N").
+        extra_paths: optional list of (path, color, linestyle, linewidth) tuples to
+            overlay before agent markers. Used by the replan-debug renderer to
+            show every candidate (agent, target) shortest path.
     """
     pos = nx.get_node_attributes(blocked_env_graph, 'pos')
     all_heights = [d.get('height', 0) for _, d in blocked_env_graph.nodes(data=True)]
@@ -80,6 +83,16 @@ def render_simulation_frame(env_map, blocked_env_graph, agents, turn_idx, output
                              for k in range(len(agent.planned_path) - 1)]
             ax.add_collection(mc.LineCollection(plan_segments, colors=color, linewidths=3.2,
                                                 zorder=6, linestyles='dotted'))
+
+    if extra_paths:
+        for path, color, linestyle, linewidth in extra_paths:
+            if path is None or len(path) < 2:
+                continue
+            segs = [[pos[path[k]], pos[path[k + 1]]] for k in range(len(path) - 1)]
+            ax.add_collection(mc.LineCollection(
+                segs, colors=color, linewidths=linewidth,
+                zorder=4, linestyles=linestyle, alpha=0.7,
+            ))
 
     src_pts, unreached_pts, reached_pts = [], [], []
     for node, data in env_map.nodes(data=True):
@@ -125,6 +138,43 @@ def clear_frame_dir(frames_dir):
     p.mkdir(parents=True, exist_ok=True)
     for f in p.glob("frame_*.png"):
         f.unlink()
+
+
+def clear_debug_dir(debug_dir):
+    """Delete existing replan_*.png from debug_dir (creates the dir if absent)."""
+    p = Path(debug_dir)
+    p.mkdir(parents=True, exist_ok=True)
+    for f in p.glob("replan_*.png"):
+        f.unlink()
+
+
+def render_replan_debug_frame(env_map, blocked_env_graph, agents, replan_idx,
+                              turn_idx, output_path, agent_colors=None):
+    """Render a debug frame showing every (agent, remaining target) shortest path
+    as a dashed line in the agent's color, on top of the regular simulation view.
+
+    Saved separately from the MP4 frames.
+    """
+    import networkx as nx  # local to keep module-level lazy
+
+    targets = [
+        n for n, d in env_map.nodes(data=True) if d.get("type") == "target_unreached"
+    ]
+    extras = []
+    for i, agent in enumerate(agents):
+        color = _agent_color(i, agent_colors)
+        for t in targets:
+            try:
+                path = nx.shortest_path(env_map, agent.position, t, weight="distance")
+            except (nx.NetworkXNoPath, nx.NodeNotFound):
+                continue
+            extras.append((path, color, "dashed", 2.0))
+
+    title = f"Replan #{replan_idx} @ turn {turn_idx} ({len(targets)} targets remaining)"
+    render_simulation_frame(
+        env_map, blocked_env_graph, agents, turn_idx, output_path,
+        agent_colors=agent_colors, title=title, extra_paths=extras,
+    )
 
 
 def make_mp4_from_frames(frames_dir, output_mp4, fps=4):

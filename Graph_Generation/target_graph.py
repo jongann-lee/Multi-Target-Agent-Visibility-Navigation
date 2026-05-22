@@ -342,40 +342,43 @@ def stochastic_accumulated_blockage_path(graph: nx.Graph, source, target,
         # SAFETY: Ensure path is long enough for obstacle margins
         start_idx = 1 + obstacle_hop
         end_idx = len(parent_path) - 1 - obstacle_hop
-        
+
         if start_idx >= end_idx:
-            continue 
-            
+            continue
+
         potential_centers = parent_path[start_idx:end_idx]
         if not potential_centers:
             continue
 
-        # --- SELECT OBSTACLE CENTERS ---
-        count = min(len(potential_centers), num_obstacles_per_path)
-        if count == 0:
-            continue
-            
-        chosen_indices = np.random.choice(len(potential_centers), size=count, replace=False)
-        centers = [potential_centers[i] for i in chosen_indices]
-        
-        # --- PROCESS EACH OBSTACLE SEPARATELY (creates separate branches) ---
-        for center_node in centers:
+        # --- BUILD A SHUFFLED POOL OF CANDIDATE CENTERS ---
+        # We iterate the pool one-by-one and accept up to num_obstacles_per_path
+        # *successful* new paths. A center is rejected (and we move on) if it
+        # produces no path or a duplicate; this avoids the previous failure mode
+        # where a parent silently contributed zero children when the few centers
+        # it picked happened to be unproductive.
+        pool_order = np.random.permutation(len(potential_centers))
+        target_children = min(len(potential_centers), num_obstacles_per_path)
+        accepted = 0
+
+        for pool_idx in pool_order:
+            if accepted >= target_children:
+                break
+
+            center_node = potential_centers[pool_idx]
             # Create a COPY of the parent's graph for this branch
             graph_copy = parent_graph.copy()
-            
+
             # --- IDENTIFY REGION (Hop-based) ---
             edges_to_remove = set()
             nearby_nodes_dict = nx.single_source_shortest_path_length(graph_copy, center_node, cutoff=obstacle_hop)
-            
+
             for node in nearby_nodes_dict:
                 if graph_copy.is_directed():
-                    # For directed graphs: collect both outgoing and incoming edges
                     for neighbor in list(graph_copy.successors(node)):
                         edges_to_remove.add((node, neighbor))
                     for neighbor in list(graph_copy.predecessors(node)):
                         edges_to_remove.add((neighbor, node))
                 else:
-                    # For undirected graphs: neighbors gives all adjacent nodes
                     for neighbor in list(graph_copy[node]):
                         edges_to_remove.add((node, neighbor))
 
@@ -383,20 +386,21 @@ def stochastic_accumulated_blockage_path(graph: nx.Graph, source, target,
             for u, v in edges_to_remove:
                 if graph_copy.has_edge(u, v):
                     graph_copy.remove_edge(u, v)
-            
+
             # --- FIND NEW PATH ---
             try:
                 new_path = nx.shortest_path(graph_copy, source=source, target=target, weight='distance')
-                new_path_tuple = tuple(new_path)
-                
-                if new_path_tuple not in seen_paths:
-                    seen_paths.add(new_path_tuple)
-                    collected_paths.append((new_path, depth + 1))  # Store with depth
-                    # Add to queue with the MODIFIED graph for next generation
-                    queue.append((new_path, graph_copy, depth + 1))
-                    
             except nx.NetworkXNoPath:
-                pass
+                continue  # obstacle disconnected s->t; try a different center
+
+            new_path_tuple = tuple(new_path)
+            if new_path_tuple in seen_paths:
+                continue  # same path as parent or previous sibling; try a different center
+
+            seen_paths.add(new_path_tuple)
+            collected_paths.append((new_path, depth + 1))
+            queue.append((new_path, graph_copy, depth + 1))
+            accepted += 1
     
     # print(f"Generated {len(collected_paths)} paths with {how_many} total attempts.")
     return collected_paths
@@ -413,18 +417,20 @@ def obstacle_sampled_paths(input_graph: nx.Graph, output_graph: nx.Graph, target
 
     
     processed_pairs = set()
-    pos = nx.get_node_attributes(input_graph, 'pos')
 
     # Iterate through each target node
     for u in target_nodes:
+        # Use single-source Dijkstra on the input graph so neighbors are ranked
+        # by actual shortest-path traversal cost, not straight-line Euclidean.
+        # Unreachable targets fall out as inf and never get picked.
+        lengths_from_u = nx.single_source_dijkstra_path_length(
+            input_graph, u, weight="distance"
+        )
         neighbors = []
         for v in target_nodes:
-            if u == v: continue
-            
-            # Simple Euclidean distance for neighbor sorting
-            pos_u = np.array(pos[u])
-            pos_v = np.array(pos[v])
-            dist = np.linalg.norm(pos_u - pos_v)
+            if u == v:
+                continue
+            dist = lengths_from_u.get(v, float("inf"))
             neighbors.append((dist, v))
 
         neighbors.sort(key=lambda x: x[0])

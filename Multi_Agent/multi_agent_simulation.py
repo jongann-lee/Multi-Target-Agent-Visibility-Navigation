@@ -29,9 +29,10 @@ if project_root not in sys.path:
 
 from Real_Life_Maps.real_map_generation import RealTerrainGrid
 from Graph_Generation.target_graph import create_fully_connected_target_graph
-from Multi_Agent.finite_horizon_MA import Agent, finite_horizon_assignment
+from Multi_Agent.finite_horizon_MA import Agent, sequential_greedy_assignment
 from Multi_Agent.simulation_utils import (
     render_simulation_frame, clear_frame_dir, make_mp4_from_frames,
+    render_replan_debug_frame, clear_debug_dir,
 )
 
 
@@ -81,11 +82,18 @@ DEFAULT_OBSTACLE_SPECS = [
 # 4. Multi-agent simulation
 # ---------------------------------------------------------------------------
 
-def _replan(env_map, agents, reward_ratio):
-    """Run Hungarian assignment and write a fresh shortest path onto each agent."""
+def _replan(env_map, agents, reward_ratio, obs_discount_factor=1.0,
+            sample_recursion=0, sample_num_obstacle=0, sample_obstacle_hop=0):
+    """Run the greedy assignment and write a fresh shortest path onto each agent."""
     for agent in agents:
         agent.planned_path = []
-    assignment = finite_horizon_assignment(env_map, agents, reward_ratio)
+    assignment = sequential_greedy_assignment(
+        env_map, agents, reward_ratio, obs_discount_factor,
+        sample_recursion=sample_recursion,
+        sample_num_obstacle=sample_num_obstacle,
+        sample_obstacle_hop=sample_obstacle_hop,
+        verbose=True,
+    )
     for i, target in assignment.items():
         try:
             agents[i].planned_path = nx.shortest_path(
@@ -104,7 +112,10 @@ def _path_blocked_by(path, blocked_pairs):
 
 
 def run_multi_agent_simulation(env_graph, blocked_env_graph, source, num_agents,
-                               reward_ratio, max_turns=2000, render_dir=None):
+                               reward_ratio, obs_discount_factor=1.0,
+                               sample_recursion=0, sample_num_obstacle=0,
+                               sample_obstacle_hop=0,
+                               max_turns=2000, render_dir=None, debug_dir=None):
     """
     Args:
         env_graph: clean planner graph (will be deep-copied for the run).
@@ -122,16 +133,27 @@ def run_multi_agent_simulation(env_graph, blocked_env_graph, source, num_agents,
     env_map = env_graph.copy()
     agents = [Agent(source) for _ in range(num_agents)]
     replan_times: list[float] = []
-
-    t0 = time.perf_counter()
-    _replan(env_map, agents, reward_ratio)
-    replan_times.append(time.perf_counter() - t0)
+    replan_count = 0
 
     def _maybe_render(idx):
         if render_dir is None:
             return
         path = os.path.join(render_dir, f"frame_{idx:04d}.png")
         render_simulation_frame(env_map, blocked_env_graph, agents, idx, path)
+
+    def _maybe_debug_replan(turn_idx):
+        if debug_dir is None:
+            return
+        path = os.path.join(debug_dir, f"replan_{replan_count:04d}_turn{turn_idx:04d}.png")
+        render_replan_debug_frame(env_map, blocked_env_graph, agents,
+                                  replan_count, turn_idx, path)
+
+    t0 = time.perf_counter()
+    _replan(env_map, agents, reward_ratio, obs_discount_factor,
+            sample_recursion, sample_num_obstacle, sample_obstacle_hop)
+    replan_times.append(time.perf_counter() - t0)
+    _maybe_debug_replan(0)
+    replan_count += 1
 
     _maybe_render(0)
 
@@ -180,20 +202,24 @@ def run_multi_agent_simulation(env_graph, blocked_env_graph, source, num_agents,
 
         if replan_needed:
             t0 = time.perf_counter()
-            _replan(env_map, agents, reward_ratio)
+            _replan(env_map, agents, reward_ratio, obs_discount_factor,
+            sample_recursion, sample_num_obstacle, sample_obstacle_hop)
             replan_times.append(time.perf_counter() - t0)
+            _maybe_debug_replan(turn)
+            replan_count += 1
 
-        # --- 3. Move each agent one step ---
+        # --- 3. Move each agent up to movement_modifier steps ---
         any_progress = False
         for agent in agents:
-            if len(agent.planned_path) < 2:
-                continue
-            next_node = agent.planned_path[1]
-            if not blocked_env_graph.has_edge(agent.position, next_node):
-                continue
-            cost = blocked_env_graph.edges[agent.position, next_node]["distance"]
-            agent.move(agent.position, next_node, cost)
-            any_progress = True
+            for _ in range(agent.movement_modifier):
+                if len(agent.planned_path) < 2:
+                    break
+                next_node = agent.planned_path[1]
+                if not blocked_env_graph.has_edge(agent.position, next_node):
+                    break
+                cost = blocked_env_graph.edges[agent.position, next_node]["distance"]
+                agent.move(agent.position, next_node, cost)
+                any_progress = True
 
         if not any_progress and not replan_needed:
             break
@@ -225,6 +251,7 @@ def run_real_map_multi_agent_benchmark(
     targets=((14, 54), (1, 29), (33, 17), (34, 35), (63,37), (37,5), (49,58)),
     num_agents=2,
     reward_ratio=1.0,
+    obs_discount_factor=1.0,
     target_num_neighbors=4,
     target_recursion=2,
     target_num_obstacles=3,
@@ -239,6 +266,8 @@ def run_real_map_multi_agent_benchmark(
     render_dir="./my_policy_simulation/output_images",
     output_mp4="./my_policy_simulation/simulation.mp4",
     mp4_fps=4,
+    debug=False,
+    debug_dir="./my_policy_simulation/replan_debug",
 ):
     here = os.path.dirname(os.path.abspath(__file__))
     output_csv_path = os.path.join(here, output_csv)
@@ -251,6 +280,7 @@ def run_real_map_multi_agent_benchmark(
     print("HYPERPARAMETERS")
     print("=" * 50)
     print(f"reward_ratio:          {reward_ratio}")
+    print(f"obs_discount_factor:   {obs_discount_factor}")
     print(f"target_num_neighbors:  {target_num_neighbors}")
     print(f"target_recursion:      {target_recursion}")
     print(f"target_num_obstacles:  {target_num_obstacles}")
@@ -323,11 +353,22 @@ def run_real_map_multi_agent_benchmark(
         clear_frame_dir(render_path)
         print(f"Rendering frames to {render_path}")
 
+    debug_path = None
+    if debug:
+        debug_path = os.path.join(here, debug_dir)
+        clear_debug_dir(debug_path)
+        print(f"Saving replan-debug frames to {debug_path}")
+
     print(f"\nRunning {num_agents} agents")
     t0 = time.perf_counter()
     result = run_multi_agent_simulation(
         env_graph, blocked_env_graph, source, num_agents, reward_ratio,
+        obs_discount_factor=obs_discount_factor,
+        sample_recursion=sample_recursion,
+        sample_num_obstacle=sample_num_obstacle,
+        sample_obstacle_hop=sample_obstacle_hop,
         render_dir=render_path,
+        debug_dir=debug_path,
     )
     total_runtime = time.perf_counter() - t0
 
@@ -351,8 +392,9 @@ def run_real_map_multi_agent_benchmark(
     print(f"Map: WV_DEM {n_size}x{n_size} | {num_agents} agents | {len(targets)} targets")
     print(f"Obstacles: {len(obstacle_specs)}")
     print(f"Completed: {result['completed']} | Turns: {result['turns']}")
-    print(f"Total cost (sum over agents): {result['total_cost']:.2f}")
-    print(f"Max agent cost:               {result['max_agent_cost']:.2f}")
+    avg_cost = result['total_cost'] / num_agents if num_agents else 0.0
+    print(f"Avg cost per agent: {avg_cost:.2f}")
+    print(f"Max agent cost:     {result['max_agent_cost']:.2f}")
     print(f"Per-agent cost: {[f'{c:.2f}' for c in result['per_agent_cost']]}")
     print(f"Total simulation runtime: {total_runtime:.3f}s")
     print(f"Replans: {len(replan_times)} | Mean replan time: {mean_replan_time*1000:.2f}ms")
@@ -373,7 +415,7 @@ def run_real_map_multi_agent_benchmark(
         "reward_ratio": reward_ratio,
         "completed": result["completed"],
         "turns": result["turns"],
-        "total_cost": float(result["total_cost"]),
+        "avg_cost_per_agent": float(avg_cost),
         "max_agent_cost": float(result["max_agent_cost"]),
         "per_agent_cost": [float(c) for c in result["per_agent_cost"]],
         "total_runtime": float(total_runtime),
@@ -403,6 +445,10 @@ def main():
     parser.add_argument("--render-dir", type=str, default="./my_policy_simulation/output_images")
     parser.add_argument("--output-mp4", type=str, default="./my_policy_simulation/simulation.mp4")
     parser.add_argument("--mp4-fps", type=int, default=4)
+    parser.add_argument("--debug", action="store_true",
+                        help="On every replan, save a separate frame overlaying all "
+                             "(agent, target) shortest paths as dashed lines.")
+    parser.add_argument("--debug-dir", type=str, default="./my_policy_simulation/replan_debug")
     args = parser.parse_args()
 
     here = os.path.dirname(os.path.abspath(__file__))
@@ -418,7 +464,8 @@ def main():
         sys.exit(1)
 
     # --- Algorithm hyperparameters (set here, not via CLI) ---
-    reward_ratio = 0.3
+    reward_ratio = 1.0
+    obs_discount_factor = 0.9
     target_num_neighbors = 3
     target_recursion = 2
     target_num_obstacles = 3
@@ -433,6 +480,7 @@ def main():
         n_size=args.grid_size,
         num_agents=args.num_agents,
         reward_ratio=reward_ratio,
+        obs_discount_factor=obs_discount_factor,
         target_num_neighbors=target_num_neighbors,
         target_recursion=target_recursion,
         target_num_obstacles=target_num_obstacles,
@@ -446,6 +494,8 @@ def main():
         render_dir=args.render_dir,
         output_mp4=args.output_mp4,
         mp4_fps=args.mp4_fps,
+        debug=args.debug,
+        debug_dir=args.debug_dir,
     )
 
 
