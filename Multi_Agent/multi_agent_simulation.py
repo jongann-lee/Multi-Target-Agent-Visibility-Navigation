@@ -84,7 +84,13 @@ DEFAULT_OBSTACLE_SPECS = [
 
 def _replan(env_map, agents, reward_ratio, obs_discount_factor=1.0,
             sample_recursion=0, sample_num_obstacle=0, sample_obstacle_hop=0):
-    """Run the greedy assignment and write a fresh shortest path onto each agent."""
+    """Run the greedy assignment and send each agent down its reward-maximizing path.
+
+    sequential_greedy_assignment scores each (agent, target) pair over a set of
+    sampled candidate paths and returns the highest-reward one. We follow that
+    path directly — it is generally NOT the shortest path for a reward-driven
+    policy, so recomputing a shortest path here would discard the planning.
+    """
     for agent in agents:
         agent.planned_path = []
     assignment = sequential_greedy_assignment(
@@ -94,13 +100,8 @@ def _replan(env_map, agents, reward_ratio, obs_discount_factor=1.0,
         sample_obstacle_hop=sample_obstacle_hop,
         verbose=True,
     )
-    for i, target in assignment.items():
-        try:
-            agents[i].planned_path = nx.shortest_path(
-                env_map, agents[i].position, target, weight="distance"
-            )
-        except (nx.NetworkXNoPath, nx.NodeNotFound):
-            agents[i].planned_path = []
+    for i, (target, path) in assignment.items():
+        agents[i].planned_path = list(path) if path else []
 
 
 def _path_blocked_by(path, blocked_pairs):
@@ -164,14 +165,27 @@ def run_multi_agent_simulation(env_graph, blocked_env_graph, source, num_agents,
             break
 
         # --- 1. Observe from each agent's current position ---
+        # An observation does two things: it reveals which assumed edges are
+        # actually blocked (unknown obstacles), and it reveals the true cost of
+        # the edges it can see (unknown roads). Roads are absent from the planner
+        # graph, so a visible road edge is learned by copying its ground-truth
+        # cost and `is_road` flag into env_map.
         newly_blocked = set()
         for agent in agents:
-            observable = set(blocked_env_graph.nodes[agent.position].get("visible_edges", []))
-            assumed = set(env_map.nodes[agent.position].get("visible_edges", []))
+            observable = set(blocked_env_graph.nodes[agent.position].get("visible_edges", [])) # From actual observation
+            assumed = set(env_map.nodes[agent.position].get("visible_edges", [])) # From internal model
             newly_blocked.update(assumed - observable)
             for e in assumed:
                 if env_map.has_edge(*e):
                     env_map.edges[e]["observed_edge"] = True
+            for e in observable:
+                if env_map.has_edge(*e) and blocked_env_graph.has_edge(*e):
+                    env_map.edges[e]["distance"] = blocked_env_graph.edges[e]["distance"]
+                    if blocked_env_graph.edges[e].get("is_road"):
+                        u, v = e
+                        env_map.edges[e]["is_road"] = True
+                        env_map.nodes[u]["is_road"] = True
+                        env_map.nodes[v]["is_road"] = True
 
         if newly_blocked:
             for e in list(newly_blocked):
@@ -296,6 +310,7 @@ def run_real_map_multi_agent_benchmark(
     road_nodes, road_edges = load_roads(road_pkl)
     print(f"Roads: {len(road_nodes)} nodes, {len(road_edges)} edges")
 
+    # Ground-truth terrain knows the roads (cheaper edge cost on road segments).
     terrain = RealTerrainGrid(
         height_grid,
         source=source,
@@ -306,7 +321,25 @@ def run_real_map_multi_agent_benchmark(
 
     print("Computing visibilities...")
     terrain.compute_all_visibilities()
-    env_graph = terrain.get_graph().copy()
+
+    # Planner terrain is road-blind: it is built with NO road information, so its
+    # edge costs carry no road discount and every `is_road` flag is False. Road
+    # information is unknown a priori and only revealed through observation
+    # (see run_multi_agent_simulation). Visibility depends only on heights, so it
+    # is identical to the ground truth — copy it instead of recomputing.
+    planner_terrain = RealTerrainGrid(
+        height_grid,
+        source=source,
+        targets=list(targets),
+        k_up=1.0, k_down=2.0,
+        road_nodes=set(), road_edges=set(),
+    )
+    nx.set_node_attributes(
+        planner_terrain.G,
+        nx.get_node_attributes(terrain.G, "visible_edges"),
+        name="visible_edges",
+    )
+    env_graph = planner_terrain.get_graph().copy()
     print(f"Graph: {env_graph.number_of_nodes()} nodes, {env_graph.number_of_edges()} edges")
 
     # Populate `num_used` on edges (needed by path reward) as a side effect of
