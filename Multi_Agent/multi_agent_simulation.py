@@ -76,21 +76,76 @@ DEFAULT_OBSTACLE_SPECS = [
 ]
 # DEFAULT_OBSTACLE_SPECS = []
 
+# Default target set (grid nodes the agents must reach).
+DEFAULT_TARGETS = [
+    (14, 54),
+    (1, 29),
+    (33, 17),
+    (34, 35),
+    (63, 37),
+    (37, 5),
+    (49, 58),
+]
+
 
 
 # ---------------------------------------------------------------------------
 # 4. Multi-agent simulation
 # ---------------------------------------------------------------------------
 
+def _recompute_num_used(env_map, source, target_num_neighbors, target_recursion,
+                        target_num_obstacles, target_obstacle_hop):
+    """Refresh the `num_used` edge attribute on env_map for the current state.
+
+    `num_used` measures how heavily each edge is used across the diverse paths
+    connecting the source to the remaining targets. It is derived from edge
+    `distance`, so as the run progresses (e.g. obstacles get discovered and
+    edges removed) the values computed at the start go stale. Recomputing here
+    rebuilds them against the planner's current map and the set of still-
+    unreached targets.
+
+    create_fully_connected_target_graph resets `num_used` to 0 internally, but
+    it *appends* to each node's `stored_path_contributions` list without
+    resetting it. That attribute is unused by the multi-agent reward, but the
+    lists would otherwise grow without bound across replans, so we clear them
+    first.
+    """
+    unreached = [n for n, d in env_map.nodes(data=True)
+                 if d.get("type") == "target_unreached"]
+    if not unreached:
+        return
+    for n in env_map.nodes():
+        if "stored_path_contributions" in env_map.nodes[n]:
+            env_map.nodes[n]["stored_path_contributions"] = []
+    create_fully_connected_target_graph(
+        env_map, source=source, targets=unreached,
+        num_neighbors=target_num_neighbors,
+        recursions=target_recursion,
+        num_obstacles=target_num_obstacles,
+        obstacle_hop=target_obstacle_hop,
+    )
+
+
 def _replan(env_map, agents, reward_ratio, obs_discount_factor=1.0,
-            sample_recursion=0, sample_num_obstacle=0, sample_obstacle_hop=0):
+            sample_recursion=0, sample_num_obstacle=0, sample_obstacle_hop=0,
+            source=None, target_num_neighbors=4, target_recursion=2,
+            target_num_obstacles=2, target_obstacle_hop=2):
     """Run the greedy assignment and send each agent down its reward-maximizing path.
+
+    Before scoring, the `num_used` edge values are recomputed against the
+    current map and remaining targets, since the path reward reads `num_used`
+    and the initial values go stale as the run progresses. See
+    _recompute_num_used.
 
     sequential_greedy_assignment scores each (agent, target) pair over a set of
     sampled candidate paths and returns the highest-reward one. We follow that
     path directly — it is generally NOT the shortest path for a reward-driven
     policy, so recomputing a shortest path here would discard the planning.
     """
+    if source is not None:
+        _recompute_num_used(env_map, source, target_num_neighbors,
+                            target_recursion, target_num_obstacles,
+                            target_obstacle_hop)
     for agent in agents:
         agent.planned_path = []
     assignment = sequential_greedy_assignment(
@@ -116,6 +171,8 @@ def run_multi_agent_simulation(env_graph, blocked_env_graph, source, num_agents,
                                reward_ratio, obs_discount_factor=1.0,
                                sample_recursion=0, sample_num_obstacle=0,
                                sample_obstacle_hop=0,
+                               target_num_neighbors=4, target_recursion=2,
+                               target_num_obstacles=2, target_obstacle_hop=2,
                                max_turns=2000, render_dir=None, debug_dir=None):
     """
     Args:
@@ -151,7 +208,11 @@ def run_multi_agent_simulation(env_graph, blocked_env_graph, source, num_agents,
 
     t0 = time.perf_counter()
     _replan(env_map, agents, reward_ratio, obs_discount_factor,
-            sample_recursion, sample_num_obstacle, sample_obstacle_hop)
+            sample_recursion, sample_num_obstacle, sample_obstacle_hop,
+            source=source, target_num_neighbors=target_num_neighbors,
+            target_recursion=target_recursion,
+            target_num_obstacles=target_num_obstacles,
+            target_obstacle_hop=target_obstacle_hop)
     replan_times.append(time.perf_counter() - t0)
     _maybe_debug_replan(0)
     replan_count += 1
@@ -204,7 +265,11 @@ def run_multi_agent_simulation(env_graph, blocked_env_graph, source, num_agents,
         if replan_needed:
             t0 = time.perf_counter()
             _replan(env_map, agents, reward_ratio, obs_discount_factor,
-            sample_recursion, sample_num_obstacle, sample_obstacle_hop)
+                    sample_recursion, sample_num_obstacle, sample_obstacle_hop,
+                    source=source, target_num_neighbors=target_num_neighbors,
+                    target_recursion=target_recursion,
+                    target_num_obstacles=target_num_obstacles,
+                    target_obstacle_hop=target_obstacle_hop)
             replan_times.append(time.perf_counter() - t0)
             _maybe_debug_replan(turn)
             replan_count += 1
@@ -249,7 +314,7 @@ def run_real_map_multi_agent_benchmark(
     road_pkl=None,
     n_size=64,
     source=(0, 0),
-    targets=((14, 54), (1, 29), (33, 17), (34, 35), (63,37), (37,5), (49,58)),
+    targets=None,
     num_agents=2,
     reward_ratio=1.0,
     obs_discount_factor=1.0,
@@ -270,6 +335,9 @@ def run_real_map_multi_agent_benchmark(
     debug=False,
     debug_dir="./my_policy_simulation/replan_debug",
 ):
+    if targets is None:
+        targets = DEFAULT_TARGETS
+
     here = os.path.dirname(os.path.abspath(__file__))
     output_csv_path = os.path.join(here, output_csv)
     output_json_path = os.path.join(here, output_json)
@@ -368,6 +436,10 @@ def run_real_map_multi_agent_benchmark(
         sample_recursion=sample_recursion,
         sample_num_obstacle=sample_num_obstacle,
         sample_obstacle_hop=sample_obstacle_hop,
+        target_num_neighbors=target_num_neighbors,
+        target_recursion=target_recursion,
+        target_num_obstacles=target_num_obstacles,
+        target_obstacle_hop=target_obstacle_hop,
         render_dir=render_path,
         debug_dir=debug_path,
     )
@@ -465,7 +537,7 @@ def main():
         sys.exit(1)
 
     # --- Algorithm hyperparameters (set here, not via CLI) ---
-    reward_ratio = 1.0
+    reward_ratio = 0.7
     obs_discount_factor = 0.9
     target_num_neighbors = 3
     target_recursion = 2
