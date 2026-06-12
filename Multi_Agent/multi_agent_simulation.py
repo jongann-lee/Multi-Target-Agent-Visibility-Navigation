@@ -68,25 +68,25 @@ def load_roads(road_pkl):
 
 # Default obstacles, mirroring Real_Life_Maps/visualization.ipynb.
 DEFAULT_OBSTACLE_SPECS = [
-    ((47, 43), 5, 3),
-    ((30, 36), 3, 5),
+    ((49, 49), 5, 3),
+    ((49, 39), 3, 5),
     ((31, 14), 4, 4),
     ((36, 55), 5, 3),
-    ((14, 17), 4, 4),
+    ((26, 50), 4, 4),
 ]
 # DEFAULT_OBSTACLE_SPECS = []
 
 # Default target set (grid nodes the agents must reach).
-# DEFAULT_TARGETS = [
-#     (14, 54),
-#     (1, 29),
-#     (33, 17),
-#     (34, 35),
-#     (63, 37),
-#     (37, 5),
-#     (49, 58),
-# ]
-DEFAULT_TARGETS = [(63,63)]
+DEFAULT_TARGETS = [
+    (14, 54),
+    (1, 29),
+    (33, 17),
+    (34, 35),
+    (63, 37),
+    (37, 5),
+    (49, 58),
+]
+# DEFAULT_TARGETS = [(63,63)]
 
 
 
@@ -130,7 +130,7 @@ def _recompute_num_used(env_map, source, target_num_neighbors, target_recursion,
 def _replan(env_map, agents, reward_ratio, obs_discount_factor=1.0,
             sample_recursion=0, sample_num_obstacle=0, sample_obstacle_hop=0,
             source=None, target_num_neighbors=4, target_recursion=2,
-            target_num_obstacles=2, target_obstacle_hop=2):
+            target_num_obstacles=2, target_obstacle_hop=2, num_workers=1):
     """Run the greedy assignment and send each agent down its reward-maximizing path.
 
     Before scoring, the `num_used` edge values are recomputed against the
@@ -155,6 +155,7 @@ def _replan(env_map, agents, reward_ratio, obs_discount_factor=1.0,
         sample_num_obstacle=sample_num_obstacle,
         sample_obstacle_hop=sample_obstacle_hop,
         verbose=True,
+        num_workers=num_workers,
     )
     for i, (target, path) in assignment.items():
         agents[i].planned_path = list(path) if path else []
@@ -174,6 +175,7 @@ def run_multi_agent_simulation(env_graph, blocked_env_graph, source, num_agents,
                                sample_obstacle_hop=0,
                                target_num_neighbors=4, target_recursion=2,
                                target_num_obstacles=2, target_obstacle_hop=2,
+                               num_workers=1,
                                max_turns=2000, render_dir=None, debug_dir=None):
     """
     Args:
@@ -213,7 +215,7 @@ def run_multi_agent_simulation(env_graph, blocked_env_graph, source, num_agents,
             source=source, target_num_neighbors=target_num_neighbors,
             target_recursion=target_recursion,
             target_num_obstacles=target_num_obstacles,
-            target_obstacle_hop=target_obstacle_hop)
+            target_obstacle_hop=target_obstacle_hop, num_workers=num_workers)
     replan_times.append(time.perf_counter() - t0)
     _maybe_debug_replan(0)
     replan_count += 1
@@ -294,7 +296,7 @@ def run_multi_agent_simulation(env_graph, blocked_env_graph, source, num_agents,
                     source=source, target_num_neighbors=target_num_neighbors,
                     target_recursion=target_recursion,
                     target_num_obstacles=target_num_obstacles,
-                    target_obstacle_hop=target_obstacle_hop)
+                    target_obstacle_hop=target_obstacle_hop, num_workers=num_workers)
             replan_times.append(time.perf_counter() - t0)
             _maybe_debug_replan(turn)
             replan_count += 1
@@ -351,6 +353,7 @@ def run_real_map_multi_agent_benchmark(
     sample_num_obstacle=3,
     sample_obstacle_hop=4,
     obstacle_specs=None,
+    num_workers=1,
     output_csv="./my_policy_simulation/real_map_ma_results.csv",
     output_json="./my_policy_simulation/real_map_ma_summary.json",
     render=False,
@@ -382,6 +385,7 @@ def run_real_map_multi_agent_benchmark(
     print(f"sample_recursion:      {sample_recursion}")
     print(f"sample_num_obstacle:   {sample_num_obstacle}")
     print(f"sample_obstacle_hop:   {sample_obstacle_hop}")
+    print(f"num_workers:           {num_workers}")
     print("=" * 50)
 
     # --- Build clean graph ---
@@ -484,6 +488,7 @@ def run_real_map_multi_agent_benchmark(
         target_recursion=target_recursion,
         target_num_obstacles=target_num_obstacles,
         target_obstacle_hop=target_obstacle_hop,
+        num_workers=num_workers,
         render_dir=render_path,
         debug_dir=debug_path,
     )
@@ -555,6 +560,9 @@ def main():
     parser.add_argument("--road-pkl", type=str, default=None)
     parser.add_argument("--grid-size", type=int, default=64)
     parser.add_argument("--num-agents", type=int, default=2)
+    parser.add_argument("--num-workers", type=int, default=max(1, (os.cpu_count() or 1) - 2),
+                        help="Worker processes for parallel (agent, target) pair "
+                             "scoring during assignment. 1 = sequential.")
     parser.add_argument("--output", type=str, default="./my_policy_simulation/real_map_ma_results.csv")
     parser.add_argument("--output-summary", type=str, default="./my_policy_simulation/real_map_ma_summary.json")
     parser.add_argument("--render", action="store_true",
@@ -581,7 +589,7 @@ def main():
         sys.exit(1)
 
     # --- Algorithm hyperparameters (set here, not via CLI) ---
-    reward_ratio = 1.0
+    reward_ratio = 0.3
     obs_discount_factor = 0.9
     target_num_neighbors = 3
     target_recursion = 2
@@ -605,6 +613,7 @@ def main():
         sample_recursion=sample_recursion,
         sample_num_obstacle=sample_num_obstacle,
         sample_obstacle_hop=sample_obstacle_hop,
+        num_workers=args.num_workers,
         output_csv=args.output,
         output_json=args.output_summary,
         render=args.render,

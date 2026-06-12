@@ -1,5 +1,8 @@
 import sys
 import os
+import atexit
+import pickle
+from concurrent.futures import ProcessPoolExecutor
 
 project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if project_root not in sys.path:
@@ -14,6 +17,104 @@ from Graph_Generation.target_graph import stochastic_accumulated_blockage_path
 
 
 UNREACHABLE_REWARD = -1e9
+
+
+# ---------------------------------------------------------------------------
+# Parallel pair-scoring infrastructure
+# ---------------------------------------------------------------------------
+#
+# Scoring an (agent, target) pair is CPU-bound pure-Python graph work
+# (candidate-path generation + reward evaluation), so the GIL rules out threads
+# — we use a process pool. The parallel unit is one whole pair (not one
+# candidate path): it is the coarsest useful task, which best amortizes the
+# per-task pickling/IPC overhead, and the expensive candidate *generation* is
+# itself per-pair and not internally parallelizable.
+
+_EXECUTOR = None
+_EXECUTOR_WORKERS = None
+_STATE_VERSION_COUNTER = 0
+
+# Worker-side cache of the deserialized state graph. The parent ships the graph
+# as pickled bytes tagged with a monotonically increasing version; a worker
+# deserializes a given version at most once, even across the many pairs it
+# scores in that round. _score_pair_core never mutates `state` (it copies before
+# scoring each candidate), so sharing one deserialized graph across a round's
+# pairs is safe.
+_WORKER_STATE_VERSION = None
+_WORKER_STATE = None
+
+
+def _get_executor(num_workers):
+    """Return a reusable ProcessPoolExecutor, or None for sequential scoring.
+
+    A single pool is created on first use and reused for the rest of the process
+    (re-created only if num_workers changes), so the process-spawn cost is paid
+    once rather than per replan. num_workers <= 1 disables parallelism.
+    """
+    global _EXECUTOR, _EXECUTOR_WORKERS
+    if num_workers is None or num_workers <= 1:
+        return None
+    if _EXECUTOR is None or _EXECUTOR_WORKERS != num_workers:
+        if _EXECUTOR is not None:
+            _EXECUTOR.shutdown(wait=False)
+        _EXECUTOR = ProcessPoolExecutor(max_workers=num_workers)
+        _EXECUTOR_WORKERS = num_workers
+    return _EXECUTOR
+
+
+@atexit.register
+def _shutdown_executor():
+    if _EXECUTOR is not None:
+        _EXECUTOR.shutdown(wait=False)
+
+
+def _worker_score_pair(state_version, state_bytes, position, cost_multiplier, target,
+                       reward_ratio, discount_factor,
+                       sample_recursion, sample_num_obstacle, sample_obstacle_hop):
+    """Process-pool entry point: deserialize (and cache) the state, then score."""
+    global _WORKER_STATE_VERSION, _WORKER_STATE
+    if _WORKER_STATE_VERSION != state_version:
+        _WORKER_STATE = pickle.loads(state_bytes)
+        _WORKER_STATE_VERSION = state_version
+    return _score_pair_core(
+        _WORKER_STATE, position, cost_multiplier, target,
+        reward_ratio, discount_factor,
+        sample_recursion, sample_num_obstacle, sample_obstacle_hop,
+    )
+
+
+def _score_pairs(state, pair_specs, reward_ratio, discount_factor,
+                 sample_recursion, sample_num_obstacle, sample_obstacle_hop,
+                 executor):
+    """Score a batch of (position, cost_multiplier, target) specs against one
+    shared `state`. Returns a list of (reward, path) in input order.
+
+    With no executor (or a trivial batch) this is a plain sequential loop —
+    behaviourally identical to calling _score_pair_core directly. Otherwise the
+    shared `state` is pickled ONCE per batch (tagged with a fresh version so
+    workers cache it) and the pairs fan out across worker processes.
+    """
+    if executor is None or len(pair_specs) <= 1:
+        return [
+            _score_pair_core(state, pos, cm, target, reward_ratio, discount_factor,
+                             sample_recursion, sample_num_obstacle, sample_obstacle_hop)
+            for (pos, cm, target) in pair_specs
+        ]
+
+    global _STATE_VERSION_COUNTER
+    _STATE_VERSION_COUNTER += 1
+    version = _STATE_VERSION_COUNTER
+    state_bytes = pickle.dumps(state, protocol=pickle.HIGHEST_PROTOCOL)
+
+    futures = [
+        executor.submit(
+            _worker_score_pair, version, state_bytes, pos, cm, target,
+            reward_ratio, discount_factor,
+            sample_recursion, sample_num_obstacle, sample_obstacle_hop,
+        )
+        for (pos, cm, target) in pair_specs
+    ]
+    return [f.result() for f in futures]
 
 
 class Agent:
@@ -50,7 +151,8 @@ def finite_horizon_assignment(env_map: nx.Graph, agents, reward_ratio: float,
                               discount_factor: float = 1.0,
                               sample_recursion: int = 0,
                               sample_num_obstacle: int = 0,
-                              sample_obstacle_hop: int = 0) -> dict:
+                              sample_obstacle_hop: int = 0,
+                              num_workers: int = 1) -> dict:
     """
     One-step bipartite assignment of agents to targets via the Hungarian algorithm.
 
@@ -93,15 +195,20 @@ def finite_horizon_assignment(env_map: nx.Graph, agents, reward_ratio: float,
     reward = np.full((n_agents, n_targets), UNREACHABLE_REWARD, dtype=float)
     paths: dict = {}
 
-    for i, agent in enumerate(agents):
-        for j, target in enumerate(targets):
-            r, path = _score_pair(
-                env_map, agent, target, reward_ratio, discount_factor,
-                sample_recursion, sample_num_obstacle, sample_obstacle_hop,
-            )
-            if r > -np.inf:
-                reward[i, j] = r
-                paths[(i, j)] = path
+    # All (agent, target) pairs are scored independently here, so the whole grid
+    # fans out across workers in one batch.
+    executor = _get_executor(num_workers)
+    pair_index = [(i, j) for i in range(n_agents) for j in range(n_targets)]
+    pair_specs = [(agents[i].position, agents[i].cost_multiplier, targets[j])
+                  for (i, j) in pair_index]
+    results = _score_pairs(
+        env_map, pair_specs, reward_ratio, discount_factor,
+        sample_recursion, sample_num_obstacle, sample_obstacle_hop, executor,
+    )
+    for (i, j), (r, path) in zip(pair_index, results):
+        if r > -np.inf:
+            reward[i, j] = r
+            paths[(i, j)] = path
 
     row_ind, col_ind = linear_sum_assignment(reward, maximize=True)
     return {
@@ -110,10 +217,11 @@ def finite_horizon_assignment(env_map: nx.Graph, agents, reward_ratio: float,
     }
 
 
-def _score_pair(state, agent, target, reward_ratio, discount_factor,
-                sample_recursion: int = 0, sample_num_obstacle: int = 0,
-                sample_obstacle_hop: int = 0):
-    """Score one (agent, target) pair on the current state. Returns (reward, path).
+def _score_pair_core(state, position, cost_multiplier, target,
+                     reward_ratio, discount_factor,
+                     sample_recursion: int = 0, sample_num_obstacle: int = 0,
+                     sample_obstacle_hop: int = 0):
+    """Score one (position, target) pair on the current state. Returns (reward, path).
 
     Mirrors RepeatedTopK.process_section: generates a candidate set of paths
     via stochastic_accumulated_blockage_path (shortest path + diverse
@@ -121,11 +229,14 @@ def _score_pair(state, agent, target, reward_ratio, discount_factor,
     (reward, path) of the best one. Set sample_recursion=0 to fall back to
     pure shortest-path scoring.
 
+    Takes `position` + `cost_multiplier` rather than an Agent so it can run in a
+    worker process without shipping the (growing) Agent trajectory.
+
     Returns (-inf, None) if the source is disconnected from the target.
     Does not mutate `state` (each scoring uses state.copy()).
     """
     candidates_with_depth = stochastic_accumulated_blockage_path(
-        state, agent.position, target,
+        state, position, target,
         recursions=sample_recursion,
         num_obstacles_per_path=sample_num_obstacle,
         obstacle_hop=sample_obstacle_hop,
@@ -135,7 +246,7 @@ def _score_pair(state, agent, target, reward_ratio, discount_factor,
 
     best_reward = -np.inf
     best_path = None
-    cm = agent.cost_multiplier
+    cm = cost_multiplier
     for path, _depth in candidates_with_depth:
         reward = calculate_path_reward(path, state.copy(), reward_ratio, discount_factor)
         if cm != 1.0:
@@ -150,12 +261,24 @@ def _score_pair(state, agent, target, reward_ratio, discount_factor,
     return best_reward, best_path
 
 
+def _score_pair(state, agent, target, reward_ratio, discount_factor,
+                sample_recursion: int = 0, sample_num_obstacle: int = 0,
+                sample_obstacle_hop: int = 0):
+    """Thin Agent-based wrapper around _score_pair_core (sequential callers)."""
+    return _score_pair_core(
+        state, agent.position, agent.cost_multiplier, target,
+        reward_ratio, discount_factor,
+        sample_recursion, sample_num_obstacle, sample_obstacle_hop,
+    )
+
+
 def sequential_greedy_assignment(env_map: nx.Graph, agents, reward_ratio: float,
                                  discount_factor: float = 1.0,
                                  sample_recursion: int = 0,
                                  sample_num_obstacle: int = 0,
                                  sample_obstacle_hop: int = 0,
-                                 verbose: bool = False) -> dict:
+                                 verbose: bool = False,
+                                 num_workers: int = 1) -> dict:
     """
     Greedy bipartite assignment that respects observation overlap between paths.
 
@@ -216,6 +339,7 @@ def sequential_greedy_assignment(env_map: nx.Graph, agents, reward_ratio: float,
         for j, t in enumerate(targets):
             print(f"  Target {j} @ {t}")
 
+    executor = _get_executor(num_workers)
     round_idx = 0
     while remaining_agents and remaining_targets:
         round_idx += 1
@@ -226,22 +350,30 @@ def sequential_greedy_assignment(env_map: nx.Graph, agents, reward_ratio: float,
         if verbose:
             print(f"\nRound {round_idx}:")
 
-        for ai in remaining_agents:
-            for target in remaining_targets:
-                reward, path = _score_pair(
-                    state, agents[ai], target, reward_ratio, discount_factor,
-                    sample_recursion, sample_num_obstacle, sample_obstacle_hop,
-                )
-                if verbose:
-                    label = f"  Agent {ai} ({color_of(ai)}) -> Target {target_id[target]} @ {target}: "
-                    if path is None:
-                        print(label + "no path")
-                    else:
-                        print(label + f"reward = {reward:.4f}")
-                if reward > best_reward:
-                    best_reward = reward
-                    best_pair = (ai, target)
-                    best_path = path
+        # The round loop is sequential — each commit mutates `state`, which the
+        # next round depends on — but within a round every (agent, target) pair
+        # is scored independently against the same `state`, so they fan out in
+        # one parallel batch. Pair order matches the old nested loop, preserving
+        # tie-breaking in the reduction below.
+        pair_index = [(ai, target)
+                      for ai in remaining_agents for target in remaining_targets]
+        pair_specs = [(agents[ai].position, agents[ai].cost_multiplier, target)
+                      for (ai, target) in pair_index]
+        results = _score_pairs(
+            state, pair_specs, reward_ratio, discount_factor,
+            sample_recursion, sample_num_obstacle, sample_obstacle_hop, executor,
+        )
+        for (ai, target), (reward, path) in zip(pair_index, results):
+            if verbose:
+                label = f"  Agent {ai} ({color_of(ai)}) -> Target {target_id[target]} @ {target}: "
+                if path is None:
+                    print(label + "no path")
+                else:
+                    print(label + f"reward = {reward:.4f}")
+            if reward > best_reward:
+                best_reward = reward
+                best_pair = (ai, target)
+                best_path = path
 
         if best_pair is None or best_reward <= -np.inf:
             if verbose:
